@@ -1,0 +1,6 @@
+{
+  "name": "WellQC",
+  "description": "Copilote d'Auto-QC physique et d'imputation de courbes par IA pour données de puits et logs Excel SPE.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
