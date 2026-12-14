@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Bot, Send, Sparkles, CheckCircle2, AlertTriangle } from "lucide-react";
+import { fetchWithFirebaseAuth, parseApiJsonResponse } from "../lib/apiHelpers";
 import type {
   AiQcReport,
   AnomalyRecord,
@@ -16,7 +17,6 @@ export interface CopilotChatMessage {
 }
 
 interface AiCopilotPanelProps {
-  authToken: string;
   info: ParsedWorkbookInfo;
   wellHeader: WellHeaderMetadata;
   summaries: CurveSummary[];
@@ -38,7 +38,6 @@ const METHOD_LABELS: Record<string, string> = {
 };
 
 export function AiCopilotPanel({
-  authToken,
   info,
   wellHeader,
   summaries,
@@ -70,30 +69,23 @@ export function AiCopilotPanel({
     setAppliedPlan(false);
     try {
       const { rawPairs: _omitRawPairs, ...compactHeader } = wellHeader;
-      const response = await fetch("/api/ai/analyze-qc", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authToken}`,
+      const response = await fetchWithFirebaseAuth("/api/ai/analyze-qc", {
+        wellHeader: compactHeader,
+        datasetMeta: {
+          fileName: info.fileName,
+          indexType: info.indexType,
+          totalRows: summaries[0]?.totalPoints ?? 0,
         },
-        body: JSON.stringify({
-          wellHeader: compactHeader,
-          datasetMeta: {
-            fileName: info.fileName,
-            indexType: info.indexType,
-            totalRows: summaries[0]?.totalPoints ?? 0,
-          },
-          configEvents,
-          curveSummaries: summaries,
-          anomaliesSample: anomalies.slice(0, 35),
-        }),
+        configEvents,
+        curveSummaries: summaries,
+        anomaliesSample: anomalies.slice(0, 35),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Impossible d'obtenir le diagnostic IA.");
-      }
-      onReportGenerated(data as AiQcReport);
+      const data = await parseApiJsonResponse<AiQcReport>(
+        response,
+        "Impossible d'obtenir le diagnostic IA."
+      );
+      onReportGenerated(data);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Erreur réseau lors de l'analyse IA.");
     } finally {
@@ -128,29 +120,22 @@ export function AiCopilotPanel({
 
     try {
       const { rawPairs: _omitRawPairs, ...compactHeader } = wellHeader;
-      const response = await fetch("/api/ai/ask", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authToken}`,
+      const response = await fetchWithFirebaseAuth("/api/ai/ask", {
+        question: trimmed,
+        contextSummary: {
+          wellHeader: compactHeader,
+          configEvents,
+          curveSummaries: summaries,
+          totalAnomalies: anomalies.length,
+          sampleAnomalies: anomalies.slice(0, 15),
+          aiReport,
         },
-        body: JSON.stringify({
-          question: trimmed,
-          contextSummary: {
-            wellHeader: compactHeader,
-            configEvents,
-            curveSummaries: summaries,
-            totalAnomalies: anomalies.length,
-            sampleAnomalies: anomalies.slice(0, 15),
-            aiReport,
-          },
-        }),
       });
 
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Erreur lors de la réponse IA.");
-      }
+      const data = await parseApiJsonResponse<{ answer?: string }>(
+        response,
+        "Erreur lors de la réponse IA."
+      );
 
       const answerText =
         typeof data.answer === "string" && data.answer.trim().length > 0

@@ -13,6 +13,10 @@ export type CurveRole =
   | "density"
   | "neutron"
   | "sonic"
+  | "caliper"
+  | "sp"
+  | "photoelectric"
+  | "porosity"
   | "mode"
   | "other";
 
@@ -29,7 +33,9 @@ export type QcFlagType =
   | "sentinel"
   | "negative"
   | "flatline"
+  | "monotonic_drift"
   | "spike"
+  | "out_of_bounds"
   | "below_bubble_point"
   | "shut_in"
   | "imputed";
@@ -70,6 +76,7 @@ export interface ConfigChangeEvent {
 export interface ColumnConfig {
   id: string;
   name: string;
+  standardMnemonic?: string;
   label: string;
   unit: string;
   role: CurveRole;
@@ -107,6 +114,7 @@ export interface AnomalyRecord {
 export interface CurveSummary {
   columnId: string;
   name: string;
+  standardMnemonic?: string;
   label: string;
   unit: string;
   role: CurveRole;
@@ -116,13 +124,16 @@ export interface CurveSummary {
   sentinelCount: number;
   negativeCount: number;
   flatlineCount: number;
+  monotonicCount: number;
   spikeCount: number;
+  outOfBoundsCount: number;
   belowPbCount: number;
   imputedCount: number;
   min: number | null;
   max: number | null;
   mean: number | null;
   completenessPct: number;
+  qualityScorePct: number;
   appliedMethod: ImputationMethod;
   rSquared?: number | null;
 }
@@ -152,8 +163,39 @@ export interface AiQcReport {
 
 export interface ParsedWorkbookInfo {
   fileName: string;
+  fileFormat?: "xlsx" | "csv" | "las";
   sheetNames: string[];
   headerSheetName: string | null;
   dataSheetName: string;
   indexType: "time" | "depth";
+  nullSentinel?: number | null;
+}
+
+export interface MatrixCurveMeta {
+  name: string;
+  standardMnemonic: string;
+  role: CurveRole;
+  unit: string;
+  completenessPct: number;
+  qualityScorePct?: number;
+  defects: number;
+  imputedCount: number;
+}
+
+export interface WellMatrixMeta {
+  fileFormat: "xlsx" | "csv" | "las";
+  indexType: "time" | "depth";
+  formation?: string;
+  curves: MatrixCurveMeta[];
+}
+
+export interface IndexBasisReport {
+  totalRows: number;
+  minIndex: number;
+  maxIndex: number;
+  medianStep: number;
+  isDescending: boolean;
+  duplicateCount: number;
+  irregularStepCount: number;
+  needsNormalization: boolean;
 }

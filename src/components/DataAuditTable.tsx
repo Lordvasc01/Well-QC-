@@ -32,6 +32,12 @@ function renderFlagBadge(flags: QcFlagType[] | undefined): { text: string; toneC
   if (flags.includes("flatline")) {
     return { text: "▲ Capteur figé", toneClass: "text-amber-700 font-semibold" };
   }
+  if (flags.includes("monotonic_drift")) {
+    return { text: "▲ Dérive linéaire", toneClass: "text-amber-700 font-semibold" };
+  }
+  if (flags.includes("out_of_bounds")) {
+    return { text: "▲ Hors bornes", toneClass: "text-amber-700 font-semibold" };
+  }
   if (flags.includes("below_bubble_point")) {
     return { text: "▲ Sous Pb", toneClass: "text-amber-700" };
   }
@@ -70,6 +76,8 @@ export function DataAuditTable({ rows, columns, onManualOverride }: DataAuditTab
             f === "negative" ||
             f === "spike" ||
             f === "flatline" ||
+            f === "monotonic_drift" ||
+            f === "out_of_bounds" ||
             f === "below_bubble_point"
         );
       }

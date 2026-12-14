@@ -1,4 +1,4 @@
-import { Download, FileText, Save, TableProperties } from "lucide-react";
+import { Download, FileCode2, FileText, Save, TableProperties } from "lucide-react";
 import type {
   AiQcReport,
   AnomalyRecord,
@@ -9,6 +9,7 @@ import type {
   WellHeaderMetadata,
 } from "../types/well";
 import { exportCleanedWorkbook } from "../lib/excelParser";
+import { exportCleanedLas } from "../lib/lasParser";
 import { downloadQcPdfReport } from "../lib/pdfReport";
 
 interface ExportViewProps {
@@ -85,6 +86,15 @@ export function ExportView({
 
           <button
             type="button"
+            onClick={() => exportCleanedLas(info, wellHeader, columns, rows)}
+            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <FileCode2 className="w-4 h-4" aria-hidden="true" />
+            <span>Exporter LAS (.las)</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onSaveToHistory}
             disabled={savingHistory}
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors disabled:opacity-60 cursor-pointer whitespace-nowrap"
@@ -132,32 +142,44 @@ export function ExportView({
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
               <tr>
                 <th className="py-2.5 px-4 font-medium">Courbe</th>
+                <th className="py-2.5 px-4 font-medium text-right">Score QC</th>
                 <th className="py-2.5 px-4 font-medium text-right">Complétude</th>
                 <th className="py-2.5 px-4 font-medium text-right">Manquants / Sentinelles</th>
-                <th className="py-2.5 px-4 font-medium text-right">Pics / Flatlines</th>
+                <th className="py-2.5 px-4 font-medium text-right">Pics / Dérives / Bornes</th>
                 <th className="py-2.5 px-4 font-medium text-right">Imputés</th>
                 <th className="py-2.5 px-4 font-medium">Méthode appliquée</th>
                 <th className="py-2.5 px-4 font-medium text-right">R² OLS</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 font-mono tabular-nums">
-              {summaries.map((s) => (
-                <tr key={s.columnId} className="h-[40px] hover:bg-slate-50/70">
-                  <td className="px-4 py-2 font-sans font-medium text-slate-900">{s.name}</td>
-                  <td className="px-4 py-2 text-right">{s.completenessPct.toFixed(1)}%</td>
-                  <td className="px-4 py-2 text-right text-rose-700">
-                    {s.missingCount + s.sentinelCount + s.negativeCount}
-                  </td>
-                  <td className="px-4 py-2 text-right text-amber-700">
-                    {s.spikeCount + s.flatlineCount}
-                  </td>
-                  <td className="px-4 py-2 text-right font-semibold text-blue-700">{s.imputedCount}</td>
-                  <td className="px-4 py-2 font-sans text-slate-700">{s.appliedMethod}</td>
-                  <td className="px-4 py-2 text-right text-slate-600">
-                    {s.rSquared !== null && s.rSquared !== undefined ? s.rSquared.toFixed(3) : "—"}
-                  </td>
-                </tr>
-              ))}
+              {summaries.map((s) => {
+                const scoreGlyph =
+                  s.qualityScorePct >= 85
+                    ? { sym: "●", cls: "text-emerald-700" }
+                    : s.qualityScorePct >= 60
+                    ? { sym: "▲", cls: "text-amber-700" }
+                    : { sym: "✖", cls: "text-rose-700" };
+                return (
+                  <tr key={s.columnId} className="h-[40px] hover:bg-slate-50/70">
+                    <td className="px-4 py-2 font-sans font-medium text-slate-900">{s.name}</td>
+                    <td className={`px-4 py-2 text-right font-semibold ${scoreGlyph.cls}`}>
+                      {scoreGlyph.sym} {s.qualityScorePct.toFixed(0)}%
+                    </td>
+                    <td className="px-4 py-2 text-right">{s.completenessPct.toFixed(1)}%</td>
+                    <td className="px-4 py-2 text-right text-rose-700">
+                      {s.missingCount + s.sentinelCount + s.negativeCount}
+                    </td>
+                    <td className="px-4 py-2 text-right text-amber-700">
+                      {s.spikeCount + s.flatlineCount + s.monotonicCount + s.outOfBoundsCount}
+                    </td>
+                    <td className="px-4 py-2 text-right font-semibold text-blue-700">{s.imputedCount}</td>
+                    <td className="px-4 py-2 font-sans text-slate-700">{s.appliedMethod}</td>
+                    <td className="px-4 py-2 text-right text-slate-600">
+                      {s.rSquared !== null && s.rSquared !== undefined ? s.rSquared.toFixed(3) : "—"}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

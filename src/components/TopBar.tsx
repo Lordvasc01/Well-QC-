@@ -59,7 +59,7 @@ export function TopBar({ activeTab, onSelectTab, onTriggerUpload }: TopBarProps)
             className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-blue-700"
           >
             <Upload className="w-4 h-4" aria-hidden="true" />
-            <span>Importer Excel / CSV</span>
+            <span>Importer (.xlsx / .las)</span>
           </button>
         </div>
       </div>

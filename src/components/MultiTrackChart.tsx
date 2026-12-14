@@ -14,6 +14,7 @@ interface MultiTrackChartProps {
   onToggleColumn: (colId: string) => void;
   wellHeader: WellHeaderMetadata;
   configEvents: ConfigChangeEvent[];
+  nullSentinel?: number | null;
 }
 
 export function MultiTrackChart({
@@ -23,6 +24,7 @@ export function MultiTrackChart({
   onToggleColumn,
   wellHeader,
   configEvents,
+  nullSentinel,
 }: MultiTrackChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showRawDefects, setShowRawDefects] = useState(true);
@@ -226,14 +228,14 @@ export function MultiTrackChart({
                 const clean = r.cleanedValues[col.id];
                 const flags = r.flags[col.id] ?? [];
                 const isDefect = flags.some((f) => f === "sentinel" || f === "negative" || f === "spike");
-                if (raw !== null && !isSentinel(raw) && !isDefect) validValues.push(raw);
-                if (clean !== null && !isSentinel(clean)) validValues.push(clean);
+                if (raw !== null && !isSentinel(raw, nullSentinel) && !isDefect) validValues.push(raw);
+                if (clean !== null && !isSentinel(clean, nullSentinel)) validValues.push(clean);
               });
 
               const rawMin = validValues.length > 0 ? Math.min(...validValues) : 0;
               const rawMax = validValues.length > 0 ? Math.max(...validValues) : 100;
               const span = Math.max(1, rawMax - rawMin);
-              const yMin = Math.max(0, rawMin - span * 0.08);
+              const yMin = rawMin >= 0 ? Math.max(0, rawMin - span * 0.08) : rawMin - span * 0.08;
               const yMax = rawMax + span * 0.12;
 
               const yForVal = (val: number): number => {
@@ -242,21 +244,25 @@ export function MultiTrackChart({
                 return yBottom - norm * trackHeight;
               };
 
-              // Build segmented paths for clean curve (observed vs imputed)
+              // Build segmented paths for clean curve (decimated for >600 rows so large LAS files stay 60fps)
               const cleanSegments: string[] = [];
+              const stride = rows.length > 600 ? Math.ceil(rows.length / 550) : 1;
               let currentSeg = "";
-              rows.forEach((r, idx) => {
-                const v = r.cleanedValues[col.id];
-                if (v === null || isSentinel(v)) {
+              for (let idx = 0; idx < rows.length; idx++) {
+                if (stride > 1 && idx % stride !== 0 && idx !== rows.length - 1) {
+                  continue;
+                }
+                const v = rows[idx].cleanedValues[col.id];
+                if (v === null || isSentinel(v, nullSentinel)) {
                   if (currentSeg) {
                     cleanSegments.push(currentSeg);
                     currentSeg = "";
                   }
-                  return;
+                  continue;
                 }
                 const cmd = currentSeg ? "L" : "M";
                 currentSeg += `${cmd}${xForIdx(idx).toFixed(1)},${yForVal(v).toFixed(1)} `;
-              });
+              }
               if (currentSeg) cleanSegments.push(currentSeg);
 
               // Build imputed highlight segments
@@ -268,7 +274,14 @@ export function MultiTrackChart({
                 .map((r, idx) => {
                   const flags = r.flags[col.id] ?? [];
                   const hasDefect = flags.some(
-                    (f) => f === "spike" || f === "flatline" || f === "negative" || f === "sentinel" || f === "missing"
+                    (f) =>
+                      f === "spike" ||
+                      f === "flatline" ||
+                      f === "monotonic_drift" ||
+                      f === "out_of_bounds" ||
+                      f === "negative" ||
+                      f === "sentinel" ||
+                      f === "missing"
                   );
                   return { r, idx, hasDefect, flags };
                 })
@@ -398,7 +411,7 @@ export function MultiTrackChart({
                     defectPoints.map((d) => {
                       const rawVal = d.r.rawValues[col.id];
                       const markerY =
-                        rawVal !== null && !isSentinel(rawVal) && rawVal >= yMin && rawVal <= yMax
+                        rawVal !== null && !isSentinel(rawVal, nullSentinel) && rawVal >= yMin && rawVal <= yMax
                           ? yForVal(rawVal)
                           : yBottom - 8;
                       const isCritical = d.flags.some(

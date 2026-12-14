@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { onAuthStateChanged } from "firebase/auth";
 import { LogOut, Save, SlidersHorizontal, Wand2 } from "lucide-react";
 import { LoginPage, type AuthSession } from "./components/LoginPage";
 import { TopBar, type WorkspaceTab } from "./components/TopBar";
@@ -8,6 +9,16 @@ import { ImportMappingView } from "./components/ImportMappingView";
 import { DataAuditTable } from "./components/DataAuditTable";
 import { ExportView } from "./components/ExportView";
 import { HistoryView, type HistoryItemSummary } from "./components/HistoryView";
+import { auth, getDisplayUsername, logOut } from "./lib/firebase";
+import { fetchWithFirebaseAuth, parseApiJsonResponse } from "./lib/apiHelpers";
+import {
+  deleteWellFromFirestore,
+  downloadWellFileFromFirestore,
+  ensureUserProfile,
+  listWellHistory,
+  loadWellSnapshotFromFirestore,
+  saveWellToFirestore,
+} from "./lib/firestoreHistory";
 import {
   HAWK_COLUMNS,
   HAWK_CONFIG_EVENTS,
@@ -19,10 +30,15 @@ import {
   buildCleanedWorkbookBase64,
   buildRawWorkbookBase64FromState,
   fileToBase64,
-  parseExcelOrCsvFile,
+  parseWellFile,
   stripExt,
 } from "./lib/excelParser";
 import { runQcAndImputation } from "./lib/qcEngine";
+import {
+  analyzeIndexBasis,
+  mergeIncomingWellIntoCurrent,
+  resampleRowsToUniformBasis,
+} from "./lib/basisTools";
 import type {
   AiQcReport,
   ColumnConfig,
@@ -32,6 +48,7 @@ import type {
   ImputationMethod,
   ParsedWorkbookInfo,
   WellHeaderMetadata,
+  WellMatrixMeta,
 } from "./types/well";
 
 function defaultImputationMap(cols: ColumnConfig[]): Record<string, ImputationMethod> {
@@ -48,8 +65,23 @@ function defaultImputationMap(cols: ColumnConfig[]): Record<string, ImputationMe
   return map;
 }
 
+interface WellSnapshotPayload {
+  info?: ParsedWorkbookInfo;
+  wellHeader?: WellHeaderMetadata;
+  configEvents?: ConfigChangeEvent[];
+  columns?: ColumnConfig[];
+  rawRows?: DataPointRow[];
+  imputationMethods?: Record<string, ImputationMethod>;
+  despikeThreshold?: number;
+  manualOverrides?: Record<string, number | null>;
+  aiReport?: AiQcReport | null;
+  chatHistory?: CopilotChatMessage[];
+}
+
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
   const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("qc");
@@ -74,6 +106,7 @@ export default function App() {
 
   const [isParsing, setIsParsing] = useState(false);
   const [parseError, setParseError] = useState<string | null>(null);
+  const [batchStatusMessage, setBatchStatusMessage] = useState<string | null>(null);
   const [isAiMapping, setIsAiMapping] = useState(false);
   const [aiMappingError, setAiMappingError] = useState<string | null>(null);
   const [aiReport, setAiReport] = useState<AiQcReport | null>(null);
@@ -83,12 +116,21 @@ export default function App() {
   const [historyItems, setHistoryItems] = useState<HistoryItemSummary[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [savingHistory, setSavingHistory] = useState(false);
-  const [activeHistoryId, setActiveHistoryId] = useState<number | null>(null);
+  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
   const [historyBanner, setHistoryBanner] = useState<string | null>(null);
+
+  const basisReport = useMemo(() => analyzeIndexBasis(rawRows), [rawRows]);
 
   // Deterministic QC + imputation calculation
   const qcResult = useMemo(() => {
-    const computed = runQcAndImputation(rawRows, columns, wellHeader, imputationMethods, despikeThreshold);
+    const computed = runQcAndImputation(
+      rawRows,
+      columns,
+      wellHeader,
+      imputationMethods,
+      despikeThreshold,
+      info.nullSentinel
+    );
     const overrideKeys = Object.keys(manualOverrides);
     if (overrideKeys.length > 0) {
       for (const key of overrideKeys) {
@@ -107,25 +149,67 @@ export default function App() {
       }
     }
     return computed;
-  }, [rawRows, columns, wellHeader, imputationMethods, despikeThreshold, manualOverrides]);
+  }, [rawRows, columns, wellHeader, imputationMethods, despikeThreshold, manualOverrides, info.nullSentinel]);
 
-  const fetchHistory = useCallback(async (token: string) => {
+  const fetchHistory = useCallback(async (uid: string) => {
     setHistoryLoading(true);
     try {
-      const res = await fetch("/api/history", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      setHistoryItems(Array.isArray(data.items) ? data.items : []);
+      const items = await listWellHistory(uid);
+      setHistoryItems(items);
+    } catch (err) {
+      setHistoryBanner(
+        err instanceof Error
+          ? `Erreur de chargement de l'historique : ${err.message}`
+          : "Impossible de charger l'historique."
+      );
     } finally {
       setHistoryLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser) {
+        setAuthSession(null);
+        setHistoryItems([]);
+        setActiveHistoryId(null);
+        setAuthReady(true);
+        return;
+      }
+
+      if (!fbUser.emailVerified) {
+        setAuthError("Votre adresse e-mail Google doit être vérifiée pour accéder à votre espace.");
+        setAuthSession(null);
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        setAuthError(null);
+        await ensureUserProfile(fbUser);
+        setAuthSession({
+          uid: fbUser.uid,
+          username: getDisplayUsername(fbUser),
+          email: fbUser.email ?? "",
+        });
+      } catch (err) {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : "Impossible d'initialiser votre profil sécurisé."
+        );
+        setAuthSession(null);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
     if (authSession) {
-      fetchHistory(authSession.token);
+      void fetchHistory(authSession.uid);
     } else {
       setHistoryItems([]);
       setActiveHistoryId(null);
@@ -141,7 +225,7 @@ export default function App() {
       overrideRawRows?: DataPointRow[];
       overrideMethods?: Record<string, ImputationMethod>;
       overrideRawPayload?: { mime: string; b64: string } | null;
-      overrideHistoryId?: number | null;
+      overrideHistoryId?: string | null;
       overrideAiReport?: AiQcReport | null;
     }) => {
       if (!authSession) return;
@@ -163,7 +247,8 @@ export default function App() {
           targetCols,
           targetHeader,
           targetMethods,
-          despikeThreshold
+          despikeThreshold,
+          targetInfo.nullSentinel
         );
 
         const totalCells = computed.summaries.reduce((acc, s) => acc + s.totalPoints, 0);
@@ -190,6 +275,37 @@ export default function App() {
         const cleanedFileName = `${stripExt(targetInfo.fileName)}_WellQC_Cleaned.xlsx`;
         const wellLabel = `${targetHeader.field} #${targetHeader.wellNumber}`.trim();
 
+        const fileFormat: "xlsx" | "csv" | "las" =
+          targetInfo.fileFormat ??
+          (targetInfo.fileName.toLowerCase().endsWith(".las")
+            ? "las"
+            : targetInfo.fileName.toLowerCase().endsWith(".csv")
+            ? "csv"
+            : "xlsx");
+
+        const matrixMeta: WellMatrixMeta = {
+          fileFormat,
+          indexType: targetInfo.indexType,
+          formation: targetHeader.formation || undefined,
+          curves: computed.summaries.map((s) => ({
+            name: s.name,
+            standardMnemonic: s.standardMnemonic ?? s.name.toUpperCase(),
+            role: s.role,
+            unit: s.unit,
+            completenessPct: s.completenessPct,
+            qualityScorePct: s.qualityScorePct,
+            defects:
+              s.missingCount +
+              s.sentinelCount +
+              s.negativeCount +
+              s.flatlineCount +
+              s.monotonicCount +
+              s.spikeCount +
+              s.outOfBoundsCount,
+            imputedCount: s.imputedCount,
+          })),
+        };
+
         const snapshotJson = JSON.stringify({
           info: targetInfo,
           wellHeader: targetHeader,
@@ -203,38 +319,26 @@ export default function App() {
           chatHistory: opts ? [] : chatHistory,
         });
 
-        const res = await fetch("/api/history", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${authSession.token}`,
-          },
-          body: JSON.stringify({
-            historyId: targetHistoryId,
-            wellLabel,
-            rawFileName: targetInfo.fileName,
-            rawMime,
-            rawDataB64,
-            cleanedFileName,
-            cleanedXlsxB64,
-            totalRows: targetRawRows.length,
-            anomaliesCount: computed.anomalies.length,
-            imputedCount: totalImputed,
-            completenessPct,
-            snapshotJson,
-          }),
+        const savedId = await saveWellToFirestore({
+          uid: authSession.uid,
+          historyId: targetHistoryId,
+          wellLabel,
+          rawFileName: targetInfo.fileName,
+          rawMime,
+          rawDataB64,
+          cleanedFileName,
+          cleanedXlsxB64,
+          totalRows: targetRawRows.length,
+          anomaliesCount: computed.anomalies.length,
+          imputedCount: totalImputed,
+          completenessPct,
+          snapshotJson,
+          matrixMeta,
         });
 
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || "Erreur d'archivage.");
-        }
-
-        if (data.item?.id) {
-          setActiveHistoryId(data.item.id);
-        }
-        await fetchHistory(authSession.token);
-        setHistoryBanner(`Archivé dans votre historique : ${targetInfo.fileName}`);
+        setActiveHistoryId(savedId);
+        await fetchHistory(authSession.uid);
+        setHistoryBanner(`Archivé dans votre compte cloud : ${targetInfo.fileName}`);
       } catch (err) {
         setHistoryBanner(
           err instanceof Error ? `Erreur d'archivage : ${err.message}` : "Erreur d'archivage."
@@ -261,51 +365,83 @@ export default function App() {
     ]
   );
 
-  const handleFileSelected = async (file: File) => {
+  const handleFilesSelected = async (files: File[]) => {
+    if (files.length === 0) return;
     setIsParsing(true);
     setParseError(null);
+    setBatchStatusMessage(null);
     setAiReport(null);
     setChatHistory([]);
     setAiMappingError(null);
     setManualOverrides({});
     setHistoryBanner(null);
 
+    let successCount = 0;
+    const failedNames: string[] = [];
+    let lastParsedFileName = "";
+
     try {
-      const [parsed, b64] = await Promise.all([parseExcelOrCsvFile(file), fileToBase64(file)]);
-      const nextMethods = defaultImputationMap(parsed.columns);
-      const nextRawPayload = {
-        mime: file.type || "application/octet-stream",
-        b64,
-      };
+      for (const file of files) {
+        try {
+          const [parsed, b64] = await Promise.all([parseWellFile(file), fileToBase64(file)]);
+          const nextMethods = defaultImputationMap(parsed.columns);
+          const nextRawPayload = {
+            mime: file.type || "application/octet-stream",
+            b64,
+          };
 
-      setInfo(parsed.info);
-      setWellHeader(parsed.wellHeader);
-      setConfigEvents(parsed.configEvents);
-      setColumns(parsed.columns);
-      setRawRows(parsed.rows);
-      setRawFilePayload(nextRawPayload);
-      setSelectedTrackIds(parsed.columns.slice(0, 4).map((c) => c.id));
-      setImputationMethods(nextMethods);
-      setActiveHistoryId(null);
-      setActiveTab("qc");
+          setInfo(parsed.info);
+          setWellHeader(parsed.wellHeader);
+          setConfigEvents(parsed.configEvents);
+          setColumns(parsed.columns);
+          setRawRows(parsed.rows);
+          setRawFilePayload(nextRawPayload);
+          setSelectedTrackIds(parsed.columns.slice(0, 4).map((c) => c.id));
+          setImputationMethods(nextMethods);
+          setActiveHistoryId(null);
 
-      // Automatically archive imported raw file + generated cleaned file in the user's account
-      await saveSnapshotToHistory({
-        overrideInfo: parsed.info,
-        overrideWellHeader: parsed.wellHeader,
-        overrideConfigEvents: parsed.configEvents,
-        overrideColumns: parsed.columns,
-        overrideRawRows: parsed.rows,
-        overrideMethods: nextMethods,
-        overrideRawPayload: nextRawPayload,
-        overrideHistoryId: null,
-        overrideAiReport: null,
-      });
-    } catch (err) {
-      setParseError(
-        err instanceof Error ? err.message : "Impossible de lire ce fichier Excel ou CSV."
-      );
-      setActiveTab("import");
+          await saveSnapshotToHistory({
+            overrideInfo: parsed.info,
+            overrideWellHeader: parsed.wellHeader,
+            overrideConfigEvents: parsed.configEvents,
+            overrideColumns: parsed.columns,
+            overrideRawRows: parsed.rows,
+            overrideMethods: nextMethods,
+            overrideRawPayload: nextRawPayload,
+            overrideHistoryId: null,
+            overrideAiReport: null,
+          });
+
+          successCount++;
+          lastParsedFileName = parsed.info.fileName;
+        } catch (fileErr) {
+          const msg =
+            fileErr instanceof Error ? fileErr.message : "Erreur de lecture.";
+          failedNames.push(`${file.name} (${msg})`);
+        }
+      }
+
+      if (successCount > 0) {
+        if (files.length > 1) {
+          const msg = `${successCount}/${files.length} fichiers importés, audités et archivés dans la Matrice Multi-Puits (puits ouvert : ${lastParsedFileName}).`;
+          setBatchStatusMessage(msg);
+          setHistoryBanner(msg);
+          if (activeTab !== "history") {
+            setActiveTab("history");
+          }
+        } else {
+          setActiveTab("qc");
+        }
+      }
+
+      if (failedNames.length > 0) {
+        setParseError(
+          `Impossible de traiter : ${failedNames.join(" · ")}`
+        );
+        if (successCount === 0) {
+          setActiveTab("import");
+        }
+      }
     } finally {
       setIsParsing(false);
     }
@@ -328,67 +464,121 @@ export default function App() {
     setHistoryBanner(null);
   };
 
-  const handleLoadHistoryItem = async (id: number) => {
+  const handleResampleBasis = (targetStep?: number) => {
+    const { rows: normalizedRows, appliedStep } = resampleRowsToUniformBasis(
+      rawRows,
+      columns,
+      info,
+      targetStep
+    );
+    setRawRows(normalizedRows);
+    setManualOverrides({});
+    setRawFilePayload(null);
+    const msg = `Index normalisé en ordre croissant au pas uniforme ${appliedStep} (${normalizedRows.length} pas).`;
+    setBatchStatusMessage(msg);
+    setHistoryBanner(msg);
+  };
+
+  const handleMergeRunFile = async (file: File) => {
+    setIsParsing(true);
+    setParseError(null);
+    setBatchStatusMessage(null);
+    try {
+      const incoming = await parseWellFile(file);
+      const merged = mergeIncomingWellIntoCurrent(
+        { info, wellHeader, configEvents, columns, rows: rawRows },
+        incoming
+      );
+      const addedDefaultMethods = defaultImputationMap(merged.columns);
+      setInfo(merged.info);
+      setWellHeader(merged.wellHeader);
+      setConfigEvents(merged.configEvents);
+      setColumns(merged.columns);
+      setRawRows(merged.rows);
+      setRawFilePayload(null);
+      setImputationMethods((prev) => ({ ...addedDefaultMethods, ...prev }));
+      setSelectedTrackIds((prev) => {
+        if (prev.length >= 4) return prev;
+        const needed = 4 - prev.length;
+        const extra = merged.columns
+          .filter((c) => !prev.includes(c.id))
+          .slice(0, needed)
+          .map((c) => c.id);
+        return [...prev, ...extra];
+      });
+      setManualOverrides({});
+      setAiReport(null);
+      const msg = `Run « ${file.name} » fusionné (+${merged.addedCount} courbes alignées au pas ${merged.appliedStep} · ${merged.rows.length} pas).`;
+      setBatchStatusMessage(msg);
+      setHistoryBanner(msg);
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : "Erreur lors de la fusion du run.");
+    } finally {
+      setIsParsing(false);
+    }
+  };
+
+  const handleLoadHistoryItem = async (id: string) => {
     if (!authSession) return;
     setHistoryBanner(null);
-    const res = await fetch(`/api/history/${id}`, {
-      headers: { Authorization: `Bearer ${authSession.token}` },
-    });
-    if (!res.ok) return;
-    const data = await res.json();
-    const snap = data.snapshot;
-    if (!snap || !snap.info) return;
+    try {
+      const data = await loadWellSnapshotFromFirestore(authSession.uid, id);
+      if (!data) return;
+      const snap = data.snapshot as WellSnapshotPayload;
+      if (!snap || !snap.info || !snap.wellHeader) return;
 
-    setInfo(snap.info);
-    setWellHeader(snap.wellHeader);
-    setConfigEvents(snap.configEvents ?? []);
-    setColumns(snap.columns ?? []);
-    setRawRows(snap.rawRows ?? []);
-    setImputationMethods(snap.imputationMethods ?? defaultImputationMap(snap.columns ?? []));
-    setDespikeThreshold(typeof snap.despikeThreshold === "number" ? snap.despikeThreshold : 4.2);
-    setManualOverrides(snap.manualOverrides ?? {});
-    setAiReport(snap.aiReport ?? null);
-    setChatHistory(Array.isArray(snap.chatHistory) ? snap.chatHistory : []);
-    setSelectedTrackIds((snap.columns ?? []).slice(0, 4).map((c: ColumnConfig) => c.id));
-    setRawFilePayload(
-      data.rawDataB64
-        ? { mime: data.rawMime || "application/octet-stream", b64: data.rawDataB64 }
-        : null
-    );
-    setActiveHistoryId(id);
-    setActiveTab("qc");
+      setInfo(snap.info);
+      setWellHeader(snap.wellHeader);
+      setConfigEvents(snap.configEvents ?? []);
+      setColumns(snap.columns ?? []);
+      setRawRows(snap.rawRows ?? []);
+      setImputationMethods(snap.imputationMethods ?? defaultImputationMap(snap.columns ?? []));
+      setDespikeThreshold(typeof snap.despikeThreshold === "number" ? snap.despikeThreshold : 4.2);
+      setManualOverrides(snap.manualOverrides ?? {});
+      setAiReport(snap.aiReport ?? null);
+      setChatHistory(Array.isArray(snap.chatHistory) ? snap.chatHistory : []);
+      setSelectedTrackIds((snap.columns ?? []).slice(0, 4).map((c: ColumnConfig) => c.id));
+      setRawFilePayload(
+        data.rawDataB64
+          ? { mime: data.rawMime || "application/octet-stream", b64: data.rawDataB64 }
+          : null
+      );
+      setActiveHistoryId(id);
+      setActiveTab("qc");
+    } catch (err) {
+      setHistoryBanner(
+        err instanceof Error ? `Erreur d'ouverture : ${err.message}` : "Impossible d'ouvrir ce puits."
+      );
+    }
   };
 
   const handleDownloadHistoryFile = async (
-    id: number,
+    id: string,
     kind: "raw" | "cleaned",
     fileName: string
   ) => {
     if (!authSession) return;
-    const res = await fetch(`/api/history/${id}/download/${kind}`, {
-      headers: { Authorization: `Bearer ${authSession.token}` },
-    });
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    try {
+      await downloadWellFileFromFirestore(authSession.uid, id, kind, fileName);
+    } catch (err) {
+      setHistoryBanner(
+        err instanceof Error
+          ? `Erreur de téléchargement : ${err.message}`
+          : "Impossible de télécharger le fichier."
+      );
+    }
   };
 
-  const handleDeleteHistoryItem = async (id: number) => {
+  const handleDeleteHistoryItem = async (id: string) => {
     if (!authSession) return;
-    const res = await fetch(`/api/history/${id}`, {
-      method: "DELETE",
-      headers: { Authorization: `Bearer ${authSession.token}` },
-    });
-    if (res.ok) {
+    try {
+      await deleteWellFromFirestore(authSession.uid, id);
       if (activeHistoryId === id) setActiveHistoryId(null);
-      await fetchHistory(authSession.token);
+      await fetchHistory(authSession.uid);
+    } catch (err) {
+      setHistoryBanner(
+        err instanceof Error ? `Erreur de suppression : ${err.message}` : "Suppression impossible."
+      );
     }
   };
 
@@ -422,25 +612,20 @@ export default function App() {
         return obj;
       });
 
-      const response = await fetch("/api/ai/map-columns", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${authSession.token}`,
-        },
-        body: JSON.stringify({ headers, sampleRows }),
+      const response = await fetchWithFirebaseAuth("/api/ai/map-columns", {
+        headers,
+        sampleRows,
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || "Erreur lors du mapping IA.");
-      }
+      const data = await parseApiJsonResponse<{
+        mappings?: Array<{
+          columnName: string;
+          role: CurveRole;
+          inferredUnit: string;
+          labelFr: string;
+        }>;
+      }>(response, "Erreur lors du mapping IA.");
 
-      const mappings = (data.mappings ?? []) as Array<{
-        columnName: string;
-        role: CurveRole;
-        inferredUnit: string;
-        labelFr: string;
-      }>;
+      const mappings = data.mappings ?? [];
 
       setColumns((prev) =>
         prev.map((col) => {
@@ -489,8 +674,19 @@ export default function App() {
     }));
   };
 
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
+        <div className="text-center space-y-2">
+          <p className="text-xl font-bold tracking-tight text-slate-900">WellQC</p>
+          <p className="text-xs text-slate-500">Chargement de votre session sécurisée...</p>
+        </div>
+      </div>
+    );
+  }
+
   if (!authSession) {
-    return <LoginPage onAuthenticated={(session) => setAuthSession(session)} />;
+    return <LoginPage initialError={authError} />;
   }
 
   // Global KPI stats
@@ -502,7 +698,7 @@ export default function App() {
     0
   );
   const sensorGlitches = qcResult.summaries.reduce(
-    (acc, s) => acc + s.flatlineCount + s.spikeCount,
+    (acc, s) => acc + s.flatlineCount + s.monotonicCount + s.spikeCount + s.outOfBoundsCount,
     0
   );
   const shutInRowsCount = qcResult.rows.filter((r) => r.isShutInRow).length;
@@ -517,11 +713,12 @@ export default function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".xlsx,.xls,.csv"
+        accept=".xlsx,.xls,.csv,.las"
+        multiple
         className="hidden"
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) handleFileSelected(file);
+          const files = Array.from(e.target.files ?? []);
+          if (files.length > 0) handleFilesSelected(files);
           e.target.value = "";
         }}
       />
@@ -575,10 +772,10 @@ export default function App() {
               <span>{savingHistory ? "Enregistrement..." : activeHistoryId ? "Enregistrer corrections" : "Sauvegarder"}</span>
             </button>
             <span aria-hidden="true">·</span>
-            <span className="font-mono text-slate-800">{authSession.user.username}</span>
+            <span className="font-mono text-slate-800">{authSession.username}</span>
             <button
               type="button"
-              onClick={() => setAuthSession(null)}
+              onClick={() => void logOut()}
               className="inline-flex items-center gap-1 text-slate-500 hover:text-rose-700 cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
@@ -599,7 +796,11 @@ export default function App() {
             rows={qcResult.rows}
             isParsing={isParsing}
             parseError={parseError}
-            onFileSelected={handleFileSelected}
+            batchStatusMessage={batchStatusMessage}
+            basisReport={basisReport}
+            onFilesSelected={handleFilesSelected}
+            onMergeRunFile={handleMergeRunFile}
+            onResampleBasis={handleResampleBasis}
             onLoadHawkDemo={handleLoadHawkDemo}
             onUpdateColumn={handleUpdateColumn}
             onAutoMapWithAi={handleAutoMapWithAi}
@@ -637,7 +838,7 @@ export default function App() {
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <span className="text-xs font-medium text-slate-500">
-                Capteurs figés &amp; Pics (Hampel)
+                Glitches, Pics &amp; Bornes
               </span>
               <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
                 <span className="text-2xl font-bold text-slate-900">{sensorGlitches}</span>
@@ -668,10 +869,10 @@ export default function App() {
               onToggleColumn={handleToggleTrack}
               wellHeader={wellHeader}
               configEvents={configEvents}
+              nullSentinel={info.nullSentinel}
             />
 
             <AiCopilotPanel
-              authToken={authSession.token}
               info={info}
               wellHeader={wellHeader}
               summaries={qcResult.summaries}
@@ -744,7 +945,13 @@ export default function App() {
                   <tbody className="divide-y divide-slate-100">
                     {qcResult.summaries.map((s) => {
                       const totalDefects =
-                        s.missingCount + s.sentinelCount + s.negativeCount + s.flatlineCount + s.spikeCount;
+                        s.missingCount +
+                        s.sentinelCount +
+                        s.negativeCount +
+                        s.flatlineCount +
+                        s.monotonicCount +
+                        s.spikeCount +
+                        s.outOfBoundsCount;
                       const col = columns.find((c) => c.id === s.columnId);
                       return (
                         <tr key={s.columnId} className="h-[42px] hover:bg-slate-50/70">
@@ -802,6 +1009,7 @@ export default function App() {
               onToggleColumn={handleToggleTrack}
               wellHeader={wellHeader}
               configEvents={configEvents}
+              nullSentinel={info.nullSentinel}
             />
 
             <DataAuditTable
@@ -821,7 +1029,7 @@ export default function App() {
             anomalies={qcResult.anomalies}
             summaries={qcResult.summaries}
             aiReport={aiReport}
-            username={authSession.user.username}
+            username={authSession.username}
             onSaveToHistory={() => saveSnapshotToHistory()}
             savingHistory={savingHistory}
           />
@@ -832,9 +1040,11 @@ export default function App() {
             items={historyItems}
             loading={historyLoading}
             savingCurrent={savingHistory}
+            isParsingBatch={isParsing}
             activeHistoryId={activeHistoryId}
             currentFileName={info.fileName}
             onSaveCurrentToHistory={() => saveSnapshotToHistory()}
+            onBatchFilesSelected={handleFilesSelected}
             onLoadHistoryItem={handleLoadHistoryItem}
             onDownloadHistoryFile={handleDownloadHistoryFile}
             onDeleteHistoryItem={handleDeleteHistoryItem}

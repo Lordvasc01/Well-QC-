@@ -9,6 +9,8 @@ import type {
   ParsedWorkbookInfo,
   WellHeaderMetadata,
 } from "../types/well";
+import { resolveMnemonicAlias } from "./mnemonicAliases";
+import { parseLasFile } from "./lasParser";
 
 const CURVE_PALETTE = [
   "#059669",
@@ -50,65 +52,15 @@ export function inferColumnRole(headerName: string): {
   role: CurveRole;
   unit: string;
   label: string;
+  standardMnemonic: string;
 } {
-  const clean = headerName.trim();
-  const lower = clean.toLowerCase();
-
-  // Extract unit inside parentheses if present
-  const unitMatch = clean.match(/\(([^)]+)\)/);
-  const extractedUnit = unitMatch ? unitMatch[1].trim() : "";
-
-  if (
-    /^(date|time|day|days|t_|elapsed|days since|prod_day|dept|depth|md|tvd)/.test(lower) ||
-    lower.includes("days since") ||
-    lower.includes("depth")
-  ) {
-    return { role: "index", unit: extractedUnit || (lower.includes("depth") || lower === "md" ? "ft" : "j"), label: clean };
-  }
-  if (lower.includes("oil") || lower.includes("qo") || lower.includes("bopd") || lower.includes("huile")) {
-    return { role: "oilRate", unit: extractedUnit || "STB/d", label: "Débit Huile" };
-  }
-  if ((lower.includes("gas") && !lower.includes("lift")) || lower.includes("qg") || lower.includes("mcfd") || lower.includes("gaz")) {
-    return { role: "gasRate", unit: extractedUnit || "Mcf/d", label: "Débit Gaz" };
-  }
-  if (lower.includes("water") || lower.includes("qw") || lower.includes("bwpd") || lower.includes("eau")) {
-    return { role: "waterRate", unit: extractedUnit || "STB/d", label: "Débit Eau" };
-  }
-  if (lower.includes("bhp") || lower.includes("bottomhole") || lower.includes("fbhp") || lower.includes("fond")) {
-    return { role: "bhp", unit: extractedUnit || "psi", label: "Pression Fond (BHP)" };
-  }
-  if (lower.includes("thp") || lower.includes("whp") || lower.includes("tubing") || lower.includes("wellhead") || lower.includes("tête")) {
-    return { role: "thp", unit: extractedUnit || "psi", label: "Pression Tête (THP)" };
-  }
-  if (lower.includes("casing") || lower.includes("chp") || lower.includes("annul")) {
-    return { role: "casingPressure", unit: extractedUnit || "psi", label: "Pression Casing" };
-  }
-  if (lower.includes("lift") || lower.includes("glir") || lower.includes("inj")) {
-    return { role: "gasLift", unit: extractedUnit || "Mcf/d", label: "Injection Gas Lift" };
-  }
-  if (lower.includes("choke") || lower.includes("duse")) {
-    return { role: "choke", unit: extractedUnit || "1/64 in", label: "Duse (Choke)" };
-  }
-  if (lower === "gr" || lower.includes("gamma")) {
-    return { role: "gammaRay", unit: extractedUnit || "API", label: "Gamma Ray (GR)" };
-  }
-  if (lower.includes("rhob") || lower.includes("dens")) {
-    return { role: "density", unit: extractedUnit || "g/cm3", label: "Densité (RHOB)" };
-  }
-  if (lower.includes("nphi") || lower.includes("neut")) {
-    return { role: "neutron", unit: extractedUnit || "v/v", label: "Neutron (NPHI)" };
-  }
-  if (lower === "rt" || lower.includes("ild") || lower.includes("res")) {
-    return { role: "resistivity", unit: extractedUnit || "ohm.m", label: "Résistivité (RT)" };
-  }
-  if (lower === "dt" || lower.includes("sonic") || lower.includes("dtc")) {
-    return { role: "sonic", unit: extractedUnit || "us/ft", label: "Sonic (DT)" };
-  }
-  if (lower.includes("mode") || lower.includes("config") || lower.includes("path") || lower.includes("status")) {
-    return { role: "mode", unit: "", label: "Mode Activation" };
-  }
-
-  return { role: "other", unit: extractedUnit, label: clean };
+  const resolved = resolveMnemonicAlias(headerName);
+  return {
+    role: resolved.role,
+    unit: resolved.unit,
+    label: resolved.label,
+    standardMnemonic: resolved.standardMnemonic,
+  };
 }
 
 function emptyWellHeader(): WellHeaderMetadata {
@@ -307,6 +259,7 @@ export async function parseExcelOrCsvFile(file: File): Promise<{
     columns.push({
       id,
       name: h,
+      standardMnemonic: inferred.standardMnemonic,
       label: inferred.label,
       unit: inferred.unit,
       role: inferred.role,
@@ -371,19 +324,36 @@ export async function parseExcelOrCsvFile(file: File): Promise<{
     };
   });
 
+  const fileFormat: "xlsx" | "csv" = /\.csv$/i.test(file.name) ? "csv" : "xlsx";
+
   return {
     info: {
       fileName: file.name,
+      fileFormat,
       sheetNames,
       headerSheetName,
       dataSheetName,
       indexType,
+      nullSentinel: null,
     },
     wellHeader,
     configEvents,
     columns,
     rows,
   };
+}
+
+export async function parseWellFile(file: File): Promise<{
+  info: ParsedWorkbookInfo;
+  wellHeader: WellHeaderMetadata;
+  configEvents: ConfigChangeEvent[];
+  columns: ColumnConfig[];
+  rows: DataPointRow[];
+}> {
+  if (/\.las$/i.test(file.name)) {
+    return parseLasFile(file);
+  }
+  return parseExcelOrCsvFile(file);
 }
 
 export function exportCleanedWorkbook(
@@ -476,6 +446,7 @@ function createCleanedWorkbook(
 
   const summaryRows = summaries.map((s) => ({
     Courbe: s.name,
+    Score_QC_Pct: Number(s.qualityScorePct.toFixed(1)),
     Unite: s.unit,
     Total_Points: s.totalPoints,
     Valides_Initiaux: s.validPoints,
@@ -483,7 +454,9 @@ function createCleanedWorkbook(
     Sentinelles: s.sentinelCount,
     Negatifs: s.negativeCount,
     Flatlines: s.flatlineCount,
+    Derive_Lineaire: s.monotonicCount,
     Pics_Outliers: s.spikeCount,
+    Hors_Bornes: s.outOfBoundsCount,
     Sous_Point_Bulle: s.belowPbCount,
     Points_Imputes: s.imputedCount,
     Methode_Imputation: s.appliedMethod,
@@ -555,7 +528,7 @@ export async function fileToBase64(file: File): Promise<string> {
 }
 
 export function stripExt(name: string): string {
-  return name.replace(/\.(xlsx|xls|csv)$/i, "");
+  return name.replace(/\.(xlsx|xls|csv|las)$/i, "");
 }
 
 function triggerDownload(blob: Blob, filename: string): void {

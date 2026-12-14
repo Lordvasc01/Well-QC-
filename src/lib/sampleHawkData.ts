@@ -84,16 +84,19 @@ export const HAWK_CONFIG_EVENTS: ConfigChangeEvent[] = [
 
 export const HAWK_WORKBOOK_INFO: ParsedWorkbookInfo = {
   fileName: "SPE_Dataset_1_HAWK_Well_3_Demo.xlsx",
+  fileFormat: "xlsx",
   sheetNames: ["Well_Header_Config", "Daily_Production_Logs"],
   headerSheetName: "Well_Header_Config",
   dataSheetName: "Daily_Production_Logs",
   indexType: "time",
+  nullSentinel: null,
 };
 
 export const HAWK_COLUMNS: ColumnConfig[] = [
   {
     id: "oil_rate",
     name: "Oil Rate (STB/d)",
+    standardMnemonic: "QO",
     label: "Débit Huile",
     unit: "STB/d",
     role: "oilRate",
@@ -104,6 +107,7 @@ export const HAWK_COLUMNS: ColumnConfig[] = [
   {
     id: "gas_rate",
     name: "Gas Rate (Mcf/d)",
+    standardMnemonic: "QG",
     label: "Débit Gaz",
     unit: "Mcf/d",
     role: "gasRate",
@@ -114,6 +118,7 @@ export const HAWK_COLUMNS: ColumnConfig[] = [
   {
     id: "water_rate",
     name: "Water Rate (STB/d)",
+    standardMnemonic: "QW",
     label: "Débit Eau",
     unit: "STB/d",
     role: "waterRate",
@@ -124,6 +129,7 @@ export const HAWK_COLUMNS: ColumnConfig[] = [
   {
     id: "bhp",
     name: "BHP (psi)",
+    standardMnemonic: "BHP",
     label: "Pression Fond (BHP)",
     unit: "psi",
     role: "bhp",
@@ -134,6 +140,7 @@ export const HAWK_COLUMNS: ColumnConfig[] = [
   {
     id: "thp",
     name: "THP (psi)",
+    standardMnemonic: "THP",
     label: "Pression Tête (THP)",
     unit: "psi",
     role: "thp",
@@ -144,6 +151,7 @@ export const HAWK_COLUMNS: ColumnConfig[] = [
   {
     id: "gas_lift",
     name: "Gas Lift Inj (Mcf/d)",
+    standardMnemonic: "GLIR",
     label: "Injection Gas Lift",
     unit: "Mcf/d",
     role: "gasLift",

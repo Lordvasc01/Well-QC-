@@ -7,11 +7,20 @@ import type {
   QcFlagType,
   WellHeaderMetadata,
 } from "../types/well";
+import { getPhysicalBoundsForCurve } from "./mnemonicAliases";
 
 const SENTINEL_VALUES = [-999.25, -999, -9999, 999.25, 9999];
 
-export function isSentinel(val: number | null): boolean {
+export function isSentinel(val: number | null, customNullSentinel?: number | null): boolean {
   if (val === null) return false;
+  if (
+    customNullSentinel !== null &&
+    customNullSentinel !== undefined &&
+    Number.isFinite(customNullSentinel) &&
+    Math.abs(val - customNullSentinel) < 0.01
+  ) {
+    return true;
+  }
   return SENTINEL_VALUES.some((s) => Math.abs(val - s) < 0.01);
 }
 
@@ -58,20 +67,21 @@ function solveLinearSystem(A: number[][], b: number[]): number[] | null {
 function fitMultivariateOls(
   rows: DataPointRow[],
   targetId: string,
-  predictorIds: string[]
+  predictorIds: string[],
+  customNullSentinel?: number | null
 ): { weights: number[]; rSquared: number } | null {
   const validRows: Array<{ x: number[]; y: number }> = [];
 
   for (const row of rows) {
     if (row.isShutInRow) continue;
     const y = row.rawValues[targetId];
-    if (y === null || isSentinel(y) || y < 0) continue;
+    if (y === null || isSentinel(y, customNullSentinel) || y < 0) continue;
 
     const x: number[] = [1];
     let allPredictorsValid = true;
     for (const pid of predictorIds) {
       const pv = row.cleanedValues[pid] ?? row.rawValues[pid];
-      if (pv === null || isSentinel(pv)) {
+      if (pv === null || isSentinel(pv, customNullSentinel)) {
         allPredictorsValid = false;
         break;
       }
@@ -199,7 +209,8 @@ export function runQcAndImputation(
   columns: ColumnConfig[],
   wellHeader: WellHeaderMetadata,
   imputationMethods: Record<string, ImputationMethod>,
-  despikeThreshold = 4.2
+  despikeThreshold = 4.2,
+  customNullSentinel?: number | null
 ): {
   rows: DataPointRow[];
   anomalies: AnomalyRecord[];
@@ -224,7 +235,7 @@ export function runQcAndImputation(
     }
     if (rateCols.length >= 1) {
       const rateVals = rateCols.map((c) => row.rawValues[c.id]);
-      const validNonNull = rateVals.filter((v) => v !== null && !isSentinel(v));
+      const validNonNull = rateVals.filter((v) => v !== null && !isSentinel(v, customNullSentinel));
       if (validNonNull.length === rateCols.length && validNonNull.every((v) => Math.abs(v!) < 0.05)) {
         row.isShutInRow = true;
       }
@@ -243,7 +254,9 @@ export function runQcAndImputation(
       sentinel: number;
       negative: number;
       flatline: number;
+      monotonic: number;
       spike: number;
+      outOfBounds: number;
       belowPb: number;
       imputed: number;
     }
@@ -255,7 +268,9 @@ export function runQcAndImputation(
       sentinel: 0,
       negative: 0,
       flatline: 0,
+      monotonic: 0,
       spike: 0,
+      outOfBounds: 0,
       belowPb: 0,
       imputed: 0,
     };
@@ -271,7 +286,7 @@ export function runQcAndImputation(
       const same =
         curr !== null &&
         prev !== null &&
-        !isSentinel(curr) &&
+        !isSentinel(curr, customNullSentinel) &&
         Math.abs(curr - prev) < 1e-6 &&
         Math.abs(curr) > 1e-4 &&
         !rows[i]?.isShutInRow &&
@@ -287,17 +302,58 @@ export function runQcAndImputation(
       }
     }
 
+    // Detect monotonic constant-slope drift (welly no_monotonic: >= 6 consecutive steps with identical non-zero delta)
+    const monotonicIndices = new Set<number>();
+    let monoStart = 1;
+    let prevDelta: number | null = null;
+    for (let i = 1; i <= rows.length; i++) {
+      const prev = rawSeries[i - 1];
+      const curr = i < rows.length ? rawSeries[i] : null;
+      const delta =
+        curr !== null &&
+        prev !== null &&
+        !isSentinel(curr, customNullSentinel) &&
+        !isSentinel(prev, customNullSentinel) &&
+        !rows[i]?.isShutInRow &&
+        !rows[i - 1]?.isShutInRow
+          ? curr - prev
+          : null;
+
+      const isConstantSlope =
+        delta !== null &&
+        prevDelta !== null &&
+        Math.abs(delta) > 1e-4 &&
+        Math.abs(delta - prevDelta) < Math.max(1e-4, Math.abs(prevDelta) * 1e-3);
+
+      if (!isConstantSlope) {
+        if (i - monoStart >= 6) {
+          for (let k = monoStart; k < i; k++) {
+            monotonicIndices.add(k);
+          }
+        }
+        monoStart = i;
+      }
+      prevDelta = delta;
+    }
+
+    // Physical bounds for this curve (welly all_between)
+    const nonSentinelVals = rawSeries.filter(
+      (v): v is number => v !== null && !isSentinel(v, customNullSentinel)
+    );
+    const sampleMed = nonSentinelVals.length > 0 ? median(nonSentinelVals) : null;
+    const bounds = getPhysicalBoundsForCurve(col.role, col.unit, sampleMed);
+
     // Detect spikes via rolling Hampel filter (window radius = 5)
     const spikeIndices = new Set<number>();
     for (let i = 0; i < rows.length; i++) {
       const v = rawSeries[i];
-      if (v === null || isSentinel(v) || v < 0 || rows[i].isShutInRow) continue;
+      if (v === null || isSentinel(v, customNullSentinel) || v < 0 || rows[i].isShutInRow) continue;
 
       const neighbors: number[] = [];
       for (let j = Math.max(0, i - 5); j <= Math.min(rows.length - 1, i + 5); j++) {
         if (j === i) continue;
         const nv = rawSeries[j];
-        if (nv !== null && !isSentinel(nv) && nv >= 0 && !rows[j].isShutInRow) {
+        if (nv !== null && !isSentinel(nv, customNullSentinel) && nv >= 0 && !rows[j].isShutInRow) {
           neighbors.push(nv);
         }
       }
@@ -306,7 +362,7 @@ export function runQcAndImputation(
         const absDevs = neighbors.map((n) => Math.abs(n - med));
         const mad = Math.max(1e-3, median(absDevs) * 1.4826);
         const z = Math.abs(v - med) / mad;
-        // Also ensure absolute relative jump is significant (> 25%) to avoid false positives on low-noise plateaus
+        // Also ensure absolute relative jump is significant (> 28%) to avoid false positives on low-noise plateaus
         if (z > despikeThreshold && Math.abs(v - med) / Math.max(1, Math.abs(med)) > 0.28) {
           spikeIndices.add(i);
         }
@@ -334,7 +390,7 @@ export function runQcAndImputation(
           cleanedValue: null,
           message: `Valeur manquante (cellule vide) sur ${col.name}`,
         });
-      } else if (isSentinel(v)) {
+      } else if (isSentinel(v, customNullSentinel)) {
         rowFlags.push("sentinel");
         countsMap[col.id].sentinel++;
         anomalies.push({
@@ -352,9 +408,22 @@ export function runQcAndImputation(
         });
       } else if (
         v < 0 &&
-        ["oilRate", "gasRate", "waterRate", "bhp", "thp", "casingPressure", "gasLift", "choke", "gammaRay", "porosity", "resistivity"].includes(
-          col.role
-        )
+        [
+          "oilRate",
+          "gasRate",
+          "waterRate",
+          "bhp",
+          "thp",
+          "casingPressure",
+          "gasLift",
+          "choke",
+          "gammaRay",
+          "resistivity",
+          "density",
+          "sonic",
+          "caliper",
+          "photoelectric",
+        ].includes(col.role)
       ) {
         rowFlags.push("negative");
         countsMap[col.id].negative++;
@@ -387,6 +456,22 @@ export function runQcAndImputation(
           cleanedValue: null,
           message: `Capteur figé (flatline à ${v} ${col.unit})`,
         });
+      } else if (monotonicIndices.has(i)) {
+        rowFlags.push("monotonic_drift");
+        countsMap[col.id].monotonic++;
+        anomalies.push({
+          id: `${col.id}_${i}_monotonic`,
+          rowIndex: i,
+          indexLabel: row.indexLabel,
+          indexValue: row.indexValue,
+          columnId: col.id,
+          columnName: col.name,
+          flag: "monotonic_drift",
+          severity: "warning",
+          rawValue: v,
+          cleanedValue: null,
+          message: `Dérive linéaire constante suspecte (${v} ${col.unit})`,
+        });
       } else if (spikeIndices.has(i)) {
         rowFlags.push("spike");
         countsMap[col.id].spike++;
@@ -403,9 +488,25 @@ export function runQcAndImputation(
           cleanedValue: null,
           message: `Pic aberrant détecté (${v} ${col.unit}) via filtre Hampel`,
         });
+      } else if (bounds && (v < bounds.min || v > bounds.max) && !row.isShutInRow) {
+        rowFlags.push("out_of_bounds");
+        countsMap[col.id].outOfBounds++;
+        anomalies.push({
+          id: `${col.id}_${i}_bounds`,
+          rowIndex: i,
+          indexLabel: row.indexLabel,
+          indexValue: row.indexValue,
+          columnId: col.id,
+          columnName: col.name,
+          flag: "out_of_bounds",
+          severity: "warning",
+          rawValue: v,
+          cleanedValue: v,
+          message: `Valeur hors bornes physiques (${v} ${col.unit || bounds.unitHint} vs [${bounds.min}, ${bounds.max}])`,
+        });
       }
 
-      if (col.role === "bhp" && bubblePoint && v !== null && !isSentinel(v) && v > 0 && v < bubblePoint) {
+      if (col.role === "bhp" && bubblePoint && v !== null && !isSentinel(v, customNullSentinel) && v > 0 && v < bubblePoint) {
         rowFlags.push("below_bubble_point");
         countsMap[col.id].belowPb++;
       }
@@ -482,7 +583,7 @@ export function runQcAndImputation(
 
     const predictorCols = columns.filter((c) => c.id !== col.id).slice(0, 5);
     const predictorIds = predictorCols.map((c) => c.id);
-    const ols = fitMultivariateOls(rows, col.id, predictorIds);
+    const ols = fitMultivariateOls(rows, col.id, predictorIds, customNullSentinel);
 
     if (ols) {
       rSquaredMap[col.id] = ols.rSquared;
@@ -501,7 +602,7 @@ export function runQcAndImputation(
         let validX = true;
         for (const pid of predictorIds) {
           const pv = rows[i].cleanedValues[pid];
-          if (pv === null || isSentinel(pv)) {
+          if (pv === null || isSentinel(pv, customNullSentinel)) {
             validX = false;
             break;
           }
@@ -518,7 +619,21 @@ export function runQcAndImputation(
 
       if (imputed !== null && Number.isFinite(imputed)) {
         const clamped =
-          ["oilRate", "gasRate", "waterRate", "bhp", "thp", "casingPressure", "gasLift", "choke"].includes(col.role)
+          [
+            "oilRate",
+            "gasRate",
+            "waterRate",
+            "bhp",
+            "thp",
+            "casingPressure",
+            "gasLift",
+            "choke",
+            "gammaRay",
+            "resistivity",
+            "density",
+            "sonic",
+            "caliper",
+          ].includes(col.role)
             ? Math.max(0, imputed)
             : imputed;
         rows[i].cleanedValues[col.id] = Number(clamped.toFixed(2));
@@ -536,20 +651,31 @@ export function runQcAndImputation(
     a.cleanedValue = rows[a.rowIndex]?.cleanedValues[a.columnId] ?? null;
   }
 
-  // Step 4: Build curve summaries
+  // Step 4: Build curve summaries (including welly-style binary QC test score)
   const summaries: CurveSummary[] = columns.map((col) => {
     const c = countsMap[col.id];
     const validRawValues = rows
       .map((r) => r.rawValues[col.id])
-      .filter((v): v is number => v !== null && !isSentinel(v) && v >= 0);
+      .filter((v): v is number => v !== null && !isSentinel(v, customNullSentinel) && v >= 0);
 
     const defectCount = c.missing + c.sentinel + c.negative + c.flatline + c.spike;
     const validPoints = Math.max(0, rows.length - defectCount);
     const completenessPct = rows.length > 0 ? (validPoints / rows.length) * 100 : 100;
 
+    // 6-check welly quality score: non-empty, no missing/sentinel, no negative, no flatline/monotonic, no spikes, within bounds
+    const passedChecks =
+      (rows.length > 0 ? 1 : 0) +
+      (c.missing + c.sentinel === 0 ? 1 : 0) +
+      (c.negative === 0 ? 1 : 0) +
+      (c.flatline + c.monotonic === 0 ? 1 : 0) +
+      (c.spike === 0 ? 1 : 0) +
+      (c.outOfBounds === 0 ? 1 : 0);
+    const qualityScorePct = (passedChecks / 6) * 100;
+
     return {
       columnId: col.id,
       name: col.name,
+      standardMnemonic: col.standardMnemonic,
       label: col.label,
       unit: col.unit,
       role: col.role,
@@ -559,13 +685,16 @@ export function runQcAndImputation(
       sentinelCount: c.sentinel,
       negativeCount: c.negative,
       flatlineCount: c.flatline,
+      monotonicCount: c.monotonic,
       spikeCount: c.spike,
+      outOfBoundsCount: c.outOfBounds,
       belowPbCount: c.belowPb,
       imputedCount: c.imputed,
       min: validRawValues.length ? Math.min(...validRawValues) : null,
       max: validRawValues.length ? Math.max(...validRawValues) : null,
       mean: validRawValues.length ? validRawValues.reduce((s, v) => s + v, 0) / validRawValues.length : null,
       completenessPct,
+      qualityScorePct,
       appliedMethod: imputationMethods[col.id] ?? "none",
       rSquared: rSquaredMap[col.id] ?? null,
     };

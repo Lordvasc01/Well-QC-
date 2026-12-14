@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated engineer workspace profile.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the engineer",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "WellFile": {
+      "title": "WellFile",
+      "description": "Audited well QC metadata and Multi-Well Matrix summary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "wellLabel": {
+          "type": "string",
+          "description": "Human readable field and well identifier",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "rawFileName": {
+          "type": "string",
+          "description": "Original uploaded filename",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "rawMime": {
+          "type": "string",
+          "description": "Original file MIME type",
+          "minLength": 1,
+          "maxLength": 150
+        },
+        "cleanedFileName": {
+          "type": "string",
+          "description": "Cleaned Excel export filename",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "totalRows": {
+          "type": "integer",
+          "description": "Total number of depth/time steps"
+        },
+        "anomaliesCount": {
+          "type": "integer",
+          "description": "Total detected QC anomalies"
+        },
+        "imputedCount": {
+          "type": "integer",
+          "description": "Total reconstructed points"
+        },
+        "completenessPct": {
+          "type": "number",
+          "description": "Overall curve completeness percentage"
+        },
+        "fileFormat": {
+          "type": "string",
+          "enum": ["xlsx", "csv", "las"],
+          "description": "Source file format"
+        },
+        "indexType": {
+          "type": "string",
+          "enum": ["time", "depth"],
+          "description": "Primary well index axis"
+        },
+        "formation": {
+          "type": "string",
+          "description": "Target reservoir formation",
+          "maxLength": 120
+        },
+        "curvesMeta": {
+          "type": "array",
+          "description": "Bounded list of standard curve QC metrics for the Multi-Well Matrix"
+        },
+        "chunkCountRaw": {
+          "type": "integer",
+          "description": "Number of raw file chunks in subcollection"
+        },
+        "chunkCountCleaned": {
+          "type": "integer",
+          "description": "Number of cleaned workbook chunks in subcollection"
+        },
+        "chunkCountSnapshot": {
+          "type": "integer",
+          "description": "Number of state snapshot chunks in subcollection"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": [
+        "ownerId",
+        "wellLabel",
+        "rawFileName",
+        "rawMime",
+        "cleanedFileName",
+        "totalRows",
+        "anomaliesCount",
+        "imputedCount",
+        "completenessPct",
+        "fileFormat",
+        "indexType",
+        "formation",
+        "curvesMeta",
+        "chunkCountRaw",
+        "chunkCountCleaned",
+        "chunkCountSnapshot",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WellFileChunk": {
+      "title": "WellFileChunk",
+      "description": "Chunked payload segment (>1MB support) for raw file, cleaned export, or QC snapshot.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["raw", "cleaned", "snapshot"],
+          "description": "Payload category"
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based chunk sequence index"
+        },
+        "payload": {
+          "type": "string",
+          "description": "Chunk string segment (max 700KB per chunk)",
+          "minLength": 1,
+          "maxLength": 700000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp"
+        }
+      },
+      "required": ["ownerId", "kind", "chunkIndex", "payload", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private engineer profile document keyed by Firebase UID."
+    },
+    "/wellFiles/{wellFileId}": {
+      "schema": { "$ref": "#/entities/WellFile" },
+      "description": "Well QC summary and Multi-Well Matrix metadata owned by an engineer."
+    },
+    "/wellFiles/{wellFileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/WellFileChunk" },
+      "description": "Chunked file and snapshot payload segments supporting multi-megabyte LAS and Excel files."
+    }
+  }
+}
